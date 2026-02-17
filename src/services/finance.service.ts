@@ -1,6 +1,8 @@
 
 import { Injectable, computed, signal, inject } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
 import { GoogleGenAI, Type } from "@google/genai";
+import { lastValueFrom } from 'rxjs';
 
 export interface Transaction {
   id: string;
@@ -10,6 +12,7 @@ export interface Transaction {
   category: string;
   isRecurring: boolean;
   type: 'expense' | 'income';
+  source?: string;
 }
 
 export interface SpendingInsight {
@@ -25,8 +28,10 @@ export interface SpendingInsight {
   providedIn: 'root'
 })
 export class FinanceService {
+  private http = inject(HttpClient);
   private transactionsSignal = signal<Transaction[]>([]);
   private isProcessingSignal = signal<boolean>(false);
+  private apiUrl = 'http://localhost:8080/transactions';
 
   readonly transactions = this.transactionsSignal.asReadonly();
   readonly isProcessing = this.isProcessingSignal.asReadonly();
@@ -52,7 +57,6 @@ export class FinanceService {
       const monthKey = t.date.toLocaleString('default', { month: 'short', year: '2-digit' });
       trendMap.set(monthKey, (trendMap.get(monthKey) || 0) + Math.abs(t.amount));
     });
-    // Sort logic requires real dates, simple sort here for demo
     const monthlyTrend = Array.from(trendMap.entries())
       .map(([month, amount]) => ({ month, amount }));
 
@@ -73,8 +77,50 @@ export class FinanceService {
   private ai: GoogleGenAI;
 
   constructor() {
-    // this.ai = new GoogleGenAI({ apiKey: process.env['GEMINI_API_KEY'] || '' });
     this.ai = new GoogleGenAI({ apiKey: "AIzaSyCN0KBVDnkBG3fDM10obN7ZQqJZlmxxlrE" });
+    this.fetchTransactionsFromBackend();
+  }
+
+  async fetchTransactionsFromBackend() {
+    try {
+      const data = await lastValueFrom(this.http.get<any[]>(this.apiUrl));
+      const mapped = data.map(t => ({
+        id: t.id,
+        date: new Date(t.date),
+        amount: t.type === 'OUTPUT' ? -t.amount : t.amount,
+        description: t.description,
+        category: t.category,
+        isRecurring: false, // Backend doesn't store this yet
+        type: t.type === 'INPUT' ? 'income' : 'expense' as any,
+        source: t.source
+      }));
+      this.transactionsSignal.set(mapped);
+    } catch (e) {
+      console.error('Failed to fetch transactions', e);
+    }
+  }
+
+  async saveTransactionsToBackend() {
+    this.isProcessingSignal.set(true);
+    try {
+      const txs = this.transactionsSignal();
+      const payload = txs.map(t => ({
+        date: t.date.toISOString().split('T')[0],
+        description: t.description,
+        amount: Math.abs(t.amount),
+        category: t.category,
+        type: t.type === 'income' ? 'INPUT' : 'OUTPUT',
+        source: t.source || 'Nubank'
+      }));
+
+      await lastValueFrom(this.http.post(this.apiUrl, payload));
+      alert('Transactions saved successfully!');
+    } catch (e) {
+      console.error('Failed to save transactions', e);
+      alert('Error saving transactions to backend.');
+    } finally {
+      this.isProcessingSignal.set(false);
+    }
   }
 
   async processCsv(fileContent: string) {
@@ -84,26 +130,20 @@ export class FinanceService {
       const newTransactions: Transaction[] = [];
       const currentIds = new Set(this.transactionsSignal().map(t => t.id));
 
-      // Skip header (index 0)
       for (let i = 1; i < lines.length; i++) {
         const line = lines[i].trim();
         if (!line) continue;
-
-        // Simple CSV split considering quotes logic is minimal for this demo
-        // Format: Data,Valor,Identificador,Descrição
         const parts = line.split(',');
-
         if (parts.length < 4) continue;
 
         const dateStr = parts[0];
         const valStr = parts[1];
         const id = parts[2];
-        // Description might contain commas, so we join the rest
         const desc = parts.slice(3).join(',');
 
-        if (currentIds.has(id)) continue; // Deduplication
+        if (currentIds.has(id)) continue;
 
-        const dateParts = dateStr.split('/'); // DD/MM/YYYY
+        const dateParts = dateStr.split('/');
         const date = new Date(
           parseInt(dateParts[2]),
           parseInt(dateParts[1]) - 1,
@@ -116,7 +156,6 @@ export class FinanceService {
         let category = 'Uncategorized';
         let isRecurring = false;
 
-        // Basic Rules Engine
         const lowerDesc = desc.toLowerCase();
         if (lowerDesc.includes('ifood') || lowerDesc.includes('restaurante')) category = 'Food';
         else if (lowerDesc.includes('uber') || lowerDesc.includes('posto')) category = 'Transport';
@@ -133,15 +172,13 @@ export class FinanceService {
           description: desc,
           category,
           isRecurring,
-          type
+          type,
+          source: 'Nubank'
         });
       }
 
-      // Add to state immediately
       this.transactionsSignal.update(curr => [...curr, ...newTransactions]);
-
-      // Trigger AI enrichment for uncategorized expenses
-      this.enrichTransactionsWithAI(newTransactions.filter(t => t.category === 'Uncategorized' && t.type === 'expense'));
+      await this.enrichTransactionsWithAI(newTransactions.filter(t => t.category === 'Uncategorized' && t.type === 'expense'));
 
     } catch (e) {
       console.error('Error parsing CSV', e);
@@ -153,9 +190,7 @@ export class FinanceService {
 
   private async enrichTransactionsWithAI(transactions: Transaction[]) {
     if (transactions.length === 0) return;
-
-    // Process in batches to be safe with tokens, let's do a small batch for demo
-    const batch = transactions.slice(0, 15); // Limit for demo speed
+    const batch = transactions.slice(0, 15);
 
     const prompt = `
       Categorize these transactions based on description. 
